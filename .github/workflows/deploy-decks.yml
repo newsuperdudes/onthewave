@@ -1,6 +1,9 @@
 name: Deploy Decks
 on:
   workflow_dispatch:
+concurrency:
+  group: deploy-decks
+  cancel-in-progress: false
 jobs:
   list:
     runs-on: ubuntu-latest
@@ -35,6 +38,10 @@ jobs:
     needs: list
     if: needs.list.outputs.dirs != '[]'
     runs-on: ubuntu-latest
+    # GoDaddy FTP drops connects from some GitHub runner IPs ("Timeout (control socket)"),
+    # retrying on the same runner does not help. A failed folder is marked and redeployed
+    # by the retry job on a fresh runner; the run goes red only if the retry fails too.
+    continue-on-error: true
     strategy:
       matrix:
         dir: ${{ fromJson(needs.list.outputs.dirs) }}
@@ -47,6 +54,119 @@ jobs:
           repository: newsuperdudes/decks
           token: ${{ secrets.GH_PAT }}
       - name: Deploy /${{ matrix.dir }} via FTP
+        id: ftp
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          server-dir: /${{ matrix.dir }}/
+          local-dir: ./${{ matrix.dir }}/
+          dangerous-clean-slate: false
+          exclude: |
+            **/.git*
+            **/.git*/**
+      - name: Mark folder for retry
+        if: failure()
+        run: mkdir -p failed && touch "failed/${{ matrix.dir }}"
+      - name: Upload retry mark
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-${{ matrix.dir }}
+          path: failed/
+  collect:
+    needs: deploy
+    runs-on: ubuntu-latest
+    outputs:
+      dirs: ${{ steps.collect.outputs.dirs }}
+    steps:
+      - name: Download retry marks
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: failed-*
+          merge-multiple: true
+          path: failed
+      - name: Collect failed folders
+        id: collect
+        run: |
+          mkdir -p failed
+          echo "dirs=$(ls failed | jq -R . | jq -s -c .)" >> "$GITHUB_OUTPUT"
+          echo "Folders to retry: $(ls failed | tr '\n' ' ')"
+  retry:
+    needs: collect
+    if: needs.collect.outputs.dirs != '[]' && needs.collect.outputs.dirs != ''
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      matrix:
+        dir: ${{ fromJson(needs.collect.outputs.dirs) }}
+      max-parallel: 2
+      fail-fast: false
+    steps:
+      - name: Checkout decks
+        uses: actions/checkout@v4
+        with:
+          repository: newsuperdudes/decks
+          token: ${{ secrets.GH_PAT }}
+      - name: Retry /${{ matrix.dir }} via FTP
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          server-dir: /${{ matrix.dir }}/
+          local-dir: ./${{ matrix.dir }}/
+          dangerous-clean-slate: false
+          exclude: |
+            **/.git*
+            **/.git*/**
+      - name: Mark folder for second retry
+        if: failure()
+        run: mkdir -p failed && touch "failed/${{ matrix.dir }}"
+      - name: Upload second retry mark
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed2-${{ matrix.dir }}
+          path: failed/
+  collect2:
+    needs: retry
+    if: always()
+    runs-on: ubuntu-latest
+    outputs:
+      dirs: ${{ steps.collect.outputs.dirs }}
+    steps:
+      - name: Download retry marks
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: failed2-*
+          merge-multiple: true
+          path: failed
+      - name: Collect failed folders
+        id: collect
+        run: |
+          mkdir -p failed
+          echo "dirs=$(ls failed | jq -R . | jq -s -c .)" >> "$GITHUB_OUTPUT"
+          echo "Folders for second retry: $(ls failed | tr '\n' ' ')"
+  retry2:
+    needs: collect2
+    if: always() && needs.collect2.outputs.dirs != '[]' && needs.collect2.outputs.dirs != ''
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        dir: ${{ fromJson(needs.collect2.outputs.dirs) }}
+      max-parallel: 2
+      fail-fast: false
+    steps:
+      - name: Checkout decks
+        uses: actions/checkout@v4
+        with:
+          repository: newsuperdudes/decks
+          token: ${{ secrets.GH_PAT }}
+      - name: Second retry /${{ matrix.dir }} via FTP
         uses: SamKirkland/FTP-Deploy-Action@v4.3.5
         with:
           server: ${{ secrets.FTP_SERVER }}
